@@ -178,5 +178,5 @@ if __name__ == "__main__":
     db_conn = init_db()
     archive_downloads(db_conn)
     # Biarkan True untuk tes pertama (simulasi). Ubah ke False nanti kalau sudah yakin ingin menghapus sungguhan.
-    clean_torrents(dry_run=True)
+    clean_torrents(dry_run=False)
     db_conn.close()
