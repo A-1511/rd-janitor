@@ -1,0 +1,38 @@
+name: Real-Debrid Smart Janitor
+
+on:
+  schedule:
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-janitor:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Jalankan RD Janitor
+        env:
+          RD_API_TOKEN: ${{ secrets.RD_API_TOKEN }}
+        run: python rd_janitor.py
+
+      - name: Simpan arsip SQLite (rd_vault.db) ke repo
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add rd_vault.db
+          git diff --quiet && git diff --staged --quiet || git commit -m "chore: update rd_vault.db [skip ci]"
+          git push
