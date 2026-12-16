@@ -94,7 +94,7 @@ with st.sidebar:
         "Real-Debrid API Token",
         value=os.getenv("RD_API_TOKEN", ""),
         type="password",
-        help="Otomatis terisi jika RD_API_TOKEN diset di environment variable"
+        help="Otomatis terisi jika RD_API_TOKEN diset di Secrets"
     )
 
     if st.button("🔄 Refresh Data Cloud", use_container_width=True):
@@ -127,12 +127,15 @@ except Exception as e:
     st.error(f"Gagal terhubung ke Real-Debrid API: {e}")
     st.stop()
 
-# Koneksi Database Lokal
+# Koneksi Database Lokal & Deduplikasi Tampilan
 conn = init_db()
-df_vault = pd.read_sql_query(
+df_vault_raw = pd.read_sql_query(
     "SELECT filename, filesize, original_link, host, generated_at FROM archived_downloads ORDER BY generated_at DESC",
     conn
 )
+df_vault = df_vault_raw.assign(
+    _fname_lower=df_vault_raw["filename"].str.strip().str.lower()
+).drop_duplicates(subset=["_fname_lower", "filesize"]).drop(columns=["_fname_lower"])
 
 # --- METRIK RINGKASAN ---
 total_cloud_bytes = sum(t.get("bytes", 0) for t in torrents)
@@ -140,7 +143,7 @@ col1, col2, col3, col4 = st.columns(4)
 col1.metric("Torrent Aktif", f"{len(torrents)} item")
 col2.metric("Total Ukuran Cloud", format_size(total_cloud_bytes))
 col3.metric("Riwayat Downloads Aktif", f"{len(downloads)} item")
-col4.metric("Arsip Lokal (SQLite)", f"{len(df_vault)} item")
+col4.metric("Arsip Unik (SQLite)", f"{len(df_vault)} item")
 
 st.divider()
 
@@ -180,12 +183,14 @@ with tab_vault:
             except Exception as e:
                 st.error(f"Gagal unrestrict: {e}")
 
-# TAB 2: SMART JANITOR
+# TAB 2: SMART JANITOR (TORRENTS + DOWNLOADS)
 with tab_janitor:
-    st.subheader("Pemindaian & Pembersihan Torrent")
+    st.subheader("Pemindaian & Pembersihan Cloud (Torrents & Downloads)")
 
-    seen_hashes = {}
     candidates = []
+
+    # 1. Pindai Torrents
+    seen_hashes = {}
     sorted_torrents = sorted(torrents, key=lambda x: x.get("added", ""), reverse=True)
 
     for t in sorted_torrents:
@@ -219,29 +224,65 @@ with tab_janitor:
         if reason:
             candidates.append({
                 "id": t_id,
-                "Nama Torrent": fname,
+                "Tipe": "Torrent",
+                "Nama File": fname,
+                "Ukuran": format_size(size_bytes),
+                "Usia (Hari)": int(age_days),
+                "Alasan": reason
+            })
+
+    # 2. Pindai Riwayat Downloads (Duplikat Nama+Ukuran & Usia)
+    seen_downloads = set()
+    sorted_downloads = sorted(downloads, key=lambda x: x.get("generated", ""), reverse=True)
+
+    for d in sorted_downloads:
+        d_id = d["id"]
+        fname = d.get("filename", "Unknown")
+        size_bytes = d.get("filesize") or 0
+        age_days = get_age_hours(d.get("generated")) / 24.0
+        whitelisted = any(kw in fname.lower() for kw in whitelist_keywords)
+        dedup_key = (fname.strip().lower(), size_bytes)
+
+        reason = None
+        if dedup_key in seen_downloads:
+            reason = "Duplikat nama & ukuran"
+        else:
+            seen_downloads.add(dedup_key)
+            if not whitelisted and age_days > max_days:
+                reason = f"Usia > {max_days} hari ({int(age_days)} hari)"
+
+        if reason:
+            candidates.append({
+                "id": d_id,
+                "Tipe": "Download",
+                "Nama File": fname,
                 "Ukuran": format_size(size_bytes),
                 "Usia (Hari)": int(age_days),
                 "Alasan": reason
             })
 
     if not candidates:
-        st.success("Akun Real-Debrid bersih! Tidak ada torrent yang memenuhi kriteria penghapusan.")
+        st.success("Akun Real-Debrid bersih! Tidak ada torrent maupun riwayat download duplikat/kadaluarsa.")
     else:
-        st.warning(f"Ditemukan **{len(candidates)} torrent** yang memenuhi kriteria penghapusan:")
+        st.warning(f"Ditemukan **{len(candidates)} item** yang memenuhi kriteria penghapusan:")
         st.dataframe(pd.DataFrame(candidates).drop(columns=["id"]), use_container_width=True, hide_index=True)
 
-        btn_label = "🔍 Jalankan Simulasi (Dry Run)" if dry_run_mode else f"🗑️ Hapus {len(candidates)} Torrent Sekarang"
+        btn_label = "🔍 Jalankan Simulasi (Dry Run)" if dry_run_mode else f"🗑️ Hapus {len(candidates)} Item Sekarang"
         if st.button(btn_label, type="primary"):
             if dry_run_mode:
                 st.info("Mode simulasi aktif. Hilangkan centang 'Mode Simulasi (Dry Run)' di sidebar untuk menghapus sungguhan.")
             else:
                 progress_bar = st.progress(0)
                 for idx, item in enumerate(candidates):
-                    rd_request("DELETE", f"/torrents/delete/{item['id']}", api_token)
+                    endpoint = (
+                        f"/torrents/delete/{item['id']}"
+                        if item["Tipe"] == "Torrent"
+                        else f"/downloads/delete/{item['id']}"
+                    )
+                    rd_request("DELETE", endpoint, api_token)
                     time.sleep(0.3)
                     progress_bar.progress((idx + 1) / len(candidates))
-                st.success(f"Selesai! {len(candidates)} torrent berhasil dihapus.")
+                st.success(f"Selesai! {len(candidates)} item berhasil dihapus.")
                 st.cache_data.clear()
                 time.sleep(1)
                 st.rerun()
