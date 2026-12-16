@@ -17,11 +17,14 @@ FILTER_CONFIG = {
     # 1. Kata kunci yang DILARANG dihapus (case-insensitive)
     "whitelist_keywords": ["backup", "flac", "collection", "manga", "komik", "autocad"],
     
-    # 2. Hapus file besar yang sudah tua (Time-To-Live)
+    # 2. Hapus file besar yang sudah tua (Time-To-Live ukuran jumbo)
     "max_size_gb": 20.0,        # Batas ukuran file dalam GB
-    "max_age_days": 30,         # Hapus jika lebih tua dari 30 hari (dan ukuran > max_size_gb)
+    "max_age_days": 30,         # Hapus jika lebih tua dari 30 hari DAN ukuran > max_size_gb
     
-    # 3. Hapus torrent yang macet/stuck (0% progress terlalu lama)
+    # 3. Hapus SEMUA torrent & riwayat download yang lebih dari 3 bulan (90 hari)
+    "absolute_max_age_days": 90,
+    
+    # 4. Hapus torrent yang macet/stuck (0% progress terlalu lama)
     "stuck_hours": 48,          # Hapus jika masih downloading/queued 0% setelah 48 jam
 }
 
@@ -78,12 +81,12 @@ def is_whitelisted(filename):
     return any(kw.lower() in name_lower for kw in FILTER_CONFIG["whitelist_keywords"])
 
 
-def get_age_hours(added_iso_str):
-    if not added_iso_str:
+def get_age_hours(iso_str):
+    if not iso_str:
         return 0
-    added_dt = datetime.fromisoformat(added_iso_str.replace("Z", "+00:00"))
+    dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
     now_dt = datetime.now(timezone.utc)
-    return (now_dt - added_dt).total_seconds() / 3600.0
+    return (now_dt - dt).total_seconds() / 3600.0
 
 
 def evaluate_torrent(torrent, seen_hashes):
@@ -116,7 +119,11 @@ def evaluate_torrent(torrent, seen_hashes):
     if status in STUCK_STATUSES and progress == 0 and age_hours > FILTER_CONFIG["stuck_hours"]:
         return True, f"Stuck 0% selama {int(age_hours)} jam"
 
-    # Filter 4: Ukuran jumbo + usia kadaluarsa (TTL)
+    # Filter 4: Usia lebih dari 3 bulan (90 hari) untuk semua ukuran
+    if age_days > FILTER_CONFIG["absolute_max_age_days"]:
+        return True, f"Usia > 3 bulan ({int(age_days)} hari)"
+
+    # Filter 5: Ukuran jumbo + usia kadaluarsa (TTL 30 hari)
     if size_gb > FILTER_CONFIG["max_size_gb"] and age_days > FILTER_CONFIG["max_age_days"]:
         return True, f"Ukuran besar ({size_gb:.1f} GB) & usia {int(age_days)} hari"
 
@@ -125,7 +132,7 @@ def evaluate_torrent(torrent, seen_hashes):
 
 def clean_torrents(dry_run=True):
     torrents = get_all_items("/torrents")
-    print(f"Total torrent dipindai: {len(torrents)}\n")
+    print(f"Total torrent dipindai: {len(torrents)}")
 
     seen_hashes = {}
     to_delete = []
@@ -138,23 +145,26 @@ def clean_torrents(dry_run=True):
             to_delete.append((t["id"], t.get("filename"), reason))
 
     if not to_delete:
-        print("Tidak ada torrent yang memenuhi kriteria penghapusan.")
+        print("-> Tidak ada torrent yang memenuhi kriteria penghapusan.\n")
         return
 
     for t_id, name, reason in to_delete:
         mode = "DRY-RUN" if dry_run else "DELETED"
-        print(f"[{mode}] {name} -> Alasan: {reason}")
+        print(f"[{mode} TORRENT] {name} -> Alasan: {reason}")
         if not dry_run:
             rd_request("DELETE", f"/torrents/delete/{t_id}")
             time.sleep(0.3)
+    print()
 
 
-def archive_downloads(conn):
+def archive_and_clean_downloads(conn, dry_run=True):
     downloads = get_all_items("/downloads")
     cur = conn.cursor()
     new_records = 0
+    to_delete = []
 
     for d in downloads:
+        # 1. Arsipkan dulu ke SQLite agar original_link tidak hilang
         cur.execute("""
             INSERT OR IGNORE INTO archived_downloads 
             (rd_id, filename, filesize, original_link, host, generated_at)
@@ -170,13 +180,36 @@ def archive_downloads(conn):
         if cur.rowcount > 0:
             new_records += 1
 
+        # 2. Cek apakah riwayat download sudah > 3 bulan (90 hari) & bukan whitelist
+        filename = d.get("filename", "Unknown")
+        age_days = get_age_hours(d.get("generated")) / 24.0
+        if not is_whitelisted(filename) and age_days > FILTER_CONFIG["absolute_max_age_days"]:
+            to_delete.append((d["id"], filename, int(age_days)))
+
     conn.commit()
-    print(f"Arsip SQLite diperbarui: +{new_records} entri baru.\n")
+    print(f"Arsip SQLite diperbarui: +{new_records} entri baru.")
+    print(f"Total riwayat downloads dipindai: {len(downloads)}")
+
+    if not to_delete:
+        print("-> Tidak ada riwayat downloads > 3 bulan yang perlu dihapus.\n")
+        return
+
+    for d_id, name, days in to_delete:
+        mode = "DRY-RUN" if dry_run else "DELETED"
+        print(f"[{mode} DOWNLOAD] {name} -> Alasan: Usia {days} hari (> 3 bulan)")
+        if not dry_run:
+            rd_request("DELETE", f"/downloads/delete/{d_id}")
+            time.sleep(0.3)
+    print()
 
 
 if __name__ == "__main__":
     db_conn = init_db()
-    archive_downloads(db_conn)
-    # Biarkan True untuk tes pertama (simulasi). Ubah ke False nanti kalau sudah yakin ingin menghapus sungguhan.
-    clean_torrents(dry_run=False)
+    
+    # Set True dulu untuk cek simulasi di log, ubah ke False jika daftarnya sudah aman
+    IS_DRY_RUN = True
+    
+    archive_and_clean_downloads(db_conn, dry_run=IS_DRY_RUN)
+    clean_torrents(dry_run=IS_DRY_RUN)
+    
     db_conn.close()
